@@ -417,6 +417,24 @@ pub async fn run_with_control_and_policy(
             message: message.clone(),
         })
         .collect();
+    if backend_output.backend_name == "matchering" {
+        // Re-measure the actual delivery, not just the WAV intermediate:
+        // AAC/MP3 encoding can introduce new intersample peaks.
+        let (lufs, peak, range) =
+            analysis::measure_full_duration_loudness(&delivery_candidate).await?;
+        anyhow::ensure!(
+            lufs.is_finite() && peak.is_finite() && range.is_finite(),
+            "Non-finite Matchering delivery measurement"
+        );
+        post_analysis.lufs_integrated = lufs;
+        post_analysis.true_peak_db = peak;
+        post_analysis.loudness_range_lu = range;
+        post_analysis.peak_to_loudness_ratio = (peak - lufs).max(0.0);
+        anyhow::ensure!(
+            peak <= -1.0 && post_analysis.clipped_samples == 0,
+            "Matchering delivery exceeds -1 dBTP or contains clipped samples ({peak:.2} dBTP)"
+        );
+    }
     verify_delivery(
         &post_analysis,
         target_lufs,
@@ -428,11 +446,13 @@ pub async fn run_with_control_and_policy(
         post_analysis.lufs_integrated, post_analysis.true_peak_db
     );
 
+    control.check_cancelled()?;
     publish_output(&delivery_candidate, &output_path, allow_overwrite)?;
     control.report("complete", 1.0, 0, None, "Mastering complete");
     post_analysis.metadata.path = output_path.clone();
     converted_guard.disarm();
-    intermediate_guard.disarm();
+    // The lossless intermediate is no longer needed after publishing.
+    drop(intermediate_guard);
 
     let total_elapsed = pipeline_start.elapsed();
     info!(
@@ -559,11 +579,19 @@ async fn process_auto(
 
         info!("Auto mode trying {} backend", engine.name());
         match engine.process(options).await {
-            Ok(output) => return Ok(output),
+            Ok(mut output) => {
+                if !failures.is_empty() {
+                    output
+                        .warnings
+                        .push(format!("Auto fell back after: {}", failures.join("; ")));
+                }
+                return Ok(output);
+            }
             Err(error) => {
                 warn!("Auto backend {} failed: {error}", engine.name());
                 failures.push(format!("{}: {error}", engine.name()));
                 let _ = std::fs::remove_file(&options.output_path);
+                options.control.check_cancelled()?;
             }
         }
     }

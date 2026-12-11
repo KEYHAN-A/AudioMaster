@@ -43,39 +43,11 @@ async fn analyze_large_file(path: &Path) -> Result<AudioAnalysis> {
     .await
     .map_err(|error| anyhow::anyhow!("Bounded analysis worker failed: {error}"))??;
 
-    let output = tokio::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-nostats", "-i"])
-        .arg(path)
-        .args([
-            "-af",
-            "loudnorm=I=-23:TP=-1:LRA=7:print_format=json",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .await
-        .context("Running bounded full-duration loudness analysis with FFmpeg")?;
-    anyhow::ensure!(output.status.success(), "FFmpeg loudness analysis failed");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let start = stderr
-        .rfind('{')
-        .context("FFmpeg loudness report was missing")?;
-    let end = stderr
-        .rfind('}')
-        .context("FFmpeg loudness report was incomplete")?;
-    let loudness: serde_json::Value = serde_json::from_str(&stderr[start..=end])?;
-    let number = |field: &str| -> Result<f64> {
-        loudness[field]
-            .as_str()
-            .context(format!("FFmpeg report omitted {field}"))?
-            .parse::<f64>()
-            .context(format!("FFmpeg returned invalid {field}"))
-    };
-    report.lufs_integrated = number("input_i")?;
-    report.true_peak_db = number("input_tp")?;
-    report.loudness_range_lu = number("input_lra")?;
-    report.peak_to_loudness_ratio = (report.true_peak_db - report.lufs_integrated).max(0.0);
+    let (lufs, peak, range) = measure_full_duration_loudness(path).await?;
+    report.lufs_integrated = lufs;
+    report.true_peak_db = peak;
+    report.loudness_range_lu = range;
+    report.peak_to_loudness_ratio = (peak - lufs).max(0.0);
 
     let probe = tokio::process::Command::new("ffprobe")
         .args([
@@ -103,4 +75,45 @@ async fn analyze_large_file(path: &Path) -> Result<AudioAnalysis> {
         }
     }
     Ok(report)
+}
+
+/// Measure the first audio stream using FFmpeg's full-duration EBU meter.
+pub(crate) async fn measure_full_duration_loudness(path: &Path) -> Result<(f64, f64, f64)> {
+    let output = tokio::process::Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            "0:a:0",
+            "-af",
+            "loudnorm=I=-23:TP=-1:LRA=7:print_format=json",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .await
+        .context("Running full-duration loudness analysis with FFmpeg")?;
+    anyhow::ensure!(output.status.success(), "FFmpeg loudness analysis failed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let start = stderr
+        .rfind('{')
+        .context("FFmpeg loudness report was missing")?;
+    let end = stderr
+        .rfind('}')
+        .context("FFmpeg loudness report was incomplete")?;
+    anyhow::ensure!(start < end, "Malformed FFmpeg loudness report");
+    let loudness: serde_json::Value = serde_json::from_str(&stderr[start..=end])?;
+    let number = |field: &str| -> Result<f64> {
+        loudness[field]
+            .as_str()
+            .context(format!("FFmpeg report omitted {field}"))?
+            .parse::<f64>()
+            .context(format!("FFmpeg returned invalid {field}"))
+    };
+    Ok((
+        number("input_i")?,
+        number("input_tp")?,
+        number("input_lra")?,
+    ))
 }

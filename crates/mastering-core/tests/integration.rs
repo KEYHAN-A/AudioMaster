@@ -294,6 +294,7 @@ async fn test_native_pipeline_renders_and_verifies_wav() {
     assert_eq!(result.backend_used, "native");
     assert!(post.true_peak_db <= -0.9);
     assert!((post.lufs_integrated - (-14.0)).abs() <= 1.0);
+    assert_eq!(std::fs::read_dir(output_dir.path()).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -598,4 +599,175 @@ async fn test_analysis_with_short_audio() {
 
     let analysis = result.unwrap();
     assert!(analysis.metadata.duration_secs < 1.0);
+}
+
+/// Requires real Matchering and FFmpeg. Run explicitly in the Matchering CI job.
+#[tokio::test]
+#[ignore = "requires a configured Matchering Python environment and FFmpeg"]
+async fn test_matchering_pipeline_delivers_verified_formats() {
+    use mastering_core::backends::MasteringEngine;
+    use mastering_core::pipeline::{self, MasteringJob};
+
+    let fixtures = tempfile::tempdir().unwrap();
+    let target = fixtures.path().join("target with spaces.wav");
+    let reference = fixtures.path().join("reference.wav");
+    for (path, amplitude, seed) in [(&target, "0.15", 42), (&reference, "0.45", 123)] {
+        let noise = format!("anoisesrc=color=pink:amplitude={amplitude}:duration=20:seed={seed}");
+        let result = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", &noise])
+            .args(["-af", "pan=stereo|c0=c0|c1=0.8*c0", "-c:a", "pcm_s24le"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    let mut config = Config::default();
+    config.backends.matchering.python_path =
+        std::env::var("MATCHERING_TEST_PYTHON").unwrap_or_else(|_| "python3".into());
+    assert!(MasteringEngine::from_config(Backend::Matchering, &config)
+        .check_available()
+        .await
+        .unwrap());
+
+    // Verify the exact delivery after lossy encoding, not only the bridge WAV.
+    for (format, extension, target_lufs) in [
+        (AudioFormat::Wav, "wav", -20.0),
+        (AudioFormat::Wav, "wav", -10.0),
+        (AudioFormat::Mp3, "mp3", -14.0),
+        (AudioFormat::Aac, "m4a", -14.0),
+    ] {
+        let output_dir = tempfile::tempdir().unwrap();
+        let output = output_dir.path().join(format!("mastered.{extension}"));
+        let job = MasteringJob {
+            input_path: target.clone(),
+            output_path: Some(output.clone()),
+            reference_path: Some(reference.clone()),
+            backend: Backend::Matchering,
+            ai_provider: None,
+            lmstudio_model: None,
+            bit_depth: Some(24),
+            format: Some(format),
+            target_lufs: Some(target_lufs),
+            no_limiter: false,
+            preset: None,
+            dry_run: false,
+        };
+        let result = pipeline::run(&job, &config).await.unwrap();
+        assert_eq!(result.backend_used, "matchering");
+        let post = result.post_analysis.unwrap();
+        assert_eq!(post.metadata.path, output);
+        assert_eq!(post.clipped_samples, 0);
+        assert!((post.lufs_integrated - target_lufs).abs() <= 1.0);
+        assert!(post.true_peak_db <= -1.0);
+        assert_eq!(std::fs::read_dir(output_dir.path()).unwrap().count(), 1);
+
+        let meter = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-hide_banner", "-nostats", "-i"])
+            .arg(&output)
+            .args([
+                "-af",
+                "loudnorm=I=-23:TP=-1:LRA=7:print_format=json",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(meter.status.success());
+        let log = String::from_utf8_lossy(&meter.stderr);
+        let report: serde_json::Value =
+            serde_json::from_str(&log[log.rfind('{').unwrap()..=log.rfind('}').unwrap()]).unwrap();
+        let lufs: f64 = report["input_i"].as_str().unwrap().parse().unwrap();
+        let peak: f64 = report["input_tp"].as_str().unwrap().parse().unwrap();
+        assert!((lufs - target_lufs).abs() <= 1.0);
+        assert!(peak <= -1.0);
+        assert!((post.lufs_integrated - lufs).abs() < 0.01);
+        assert!((post.true_peak_db - peak).abs() < 0.01);
+    }
+}
+
+#[tokio::test]
+async fn native_cancellation_during_verification_cleans_artifacts() {
+    use mastering_core::control::ProcessingControl;
+    use mastering_core::pipeline::{self, MasteringJob};
+    use std::sync::{Arc, Mutex};
+
+    let input = create_test_wav();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = output_dir.path().join("cancelled.wav");
+    let job = MasteringJob {
+        input_path: input.path().to_path_buf(),
+        output_path: Some(output.clone()),
+        reference_path: None,
+        backend: Backend::Native,
+        ai_provider: None,
+        lmstudio_model: None,
+        bit_depth: Some(24),
+        format: Some(AudioFormat::Wav),
+        target_lufs: Some(-14.0),
+        no_limiter: false,
+        preset: None,
+        dry_run: false,
+    };
+    let holder = Arc::new(Mutex::new(None::<ProcessingControl>));
+    let callback_holder = Arc::downgrade(&holder);
+    let control = ProcessingControl::with_callback(move |progress| {
+        if progress.stage == "verification" {
+            if let Some(holder) = callback_holder.upgrade() {
+                if let Some(control) = holder.lock().unwrap().take() {
+                    control.cancel();
+                }
+            }
+        }
+    });
+    *holder.lock().unwrap() = Some(control.clone());
+    let error = pipeline::run_with_control(&job, &Config::default(), control)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error:#}");
+    assert!(!output.exists());
+    assert_eq!(std::fs::read_dir(output_dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn auto_reports_unavailable_matchering_and_cleans_artifacts() {
+    use mastering_core::pipeline::{self, MasteringJob};
+
+    let input = create_test_wav();
+    let reference = create_test_wav();
+    let output_dir = tempfile::tempdir().unwrap();
+    let output = output_dir.path().join("fallback.wav");
+    let mut config = Config::default();
+    config.backends.matchering.python_path = output_dir
+        .path()
+        .join("nonexistent-python")
+        .to_string_lossy()
+        .into_owned();
+    let job = MasteringJob {
+        input_path: input.path().to_path_buf(),
+        output_path: Some(output.clone()),
+        reference_path: Some(reference.path().to_path_buf()),
+        backend: Backend::Auto,
+        ai_provider: None,
+        lmstudio_model: None,
+        bit_depth: Some(24),
+        format: Some(AudioFormat::Wav),
+        target_lufs: Some(-14.0),
+        no_limiter: false,
+        preset: None,
+        dry_run: false,
+    };
+    let result = pipeline::run(&job, &config).await.unwrap();
+    assert_eq!(result.backend_used, "native/reference");
+    assert!(result
+        .warnings
+        .iter()
+        .any(|warning| { warning.message.contains("Auto fell back after: matchering") }));
+    assert!(output.exists());
+    assert_eq!(std::fs::read_dir(output_dir.path()).unwrap().count(), 1);
 }
