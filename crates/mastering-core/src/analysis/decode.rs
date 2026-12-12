@@ -18,6 +18,7 @@ pub struct DecodedAudio {
     pub sample_rate: u32,
     pub channels: u16,
     pub total_frames: u64,
+    pub bit_depth: Option<u16>,
 }
 
 impl DecodedAudio {
@@ -82,28 +83,14 @@ fn decode_audio_with_limit(
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
 
-    let sample_rate = codec_params.sample_rate.context("Missing sample rate")?;
-    let channels = codec_params.channels.map(|c| c.count() as u16).unwrap_or(2);
-    anyhow::ensure!(
-        channels == 1 || channels == 2,
-        "Only mono and stereo sources are supported (found {channels} channels)"
-    );
-    anyhow::ensure!(
-        (8_000..=384_000).contains(&sample_rate),
-        "Unsupported sample rate: {sample_rate} Hz"
-    );
-    if !truncate {
-        if let Some(frames) = codec_params.n_frames {
-            let estimated_samples = usize::try_from(frames)
-                .ok()
-                .and_then(|value| value.checked_mul(channels as usize))
-                .context("Decoded audio is too large for this build")?;
-            anyhow::ensure!(
-                estimated_samples <= max_samples,
-                "Decoded audio exceeds the current 256 MiB processing limit"
-            );
-        }
-    }
+    let sample_rate = codec_params
+        .sample_rate
+        .context("Missing sample rate")?;
+    let channels = codec_params
+        .channels
+        .map(|c| c.count() as u16)
+        .unwrap_or(2);
+    let bit_depth = codec_params.bits_per_sample.map(|b| b as u16);
 
     let dec_opts = DecoderOptions::default();
     let mut decoder = symphonia::default::get_codecs()
@@ -163,5 +150,6 @@ fn decode_audio_with_limit(
         sample_rate,
         channels,
         total_frames,
+        bit_depth,
     })
 }
